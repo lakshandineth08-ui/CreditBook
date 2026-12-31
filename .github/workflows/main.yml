@@ -1,0 +1,331 @@
+import 'dart:convert';
+import 'dart:io';
+import 'package:file_selector/file_selector.dart';
+import 'package:flutter/material.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:share_plus/share_plus.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:sqflite/sqflite.dart';
+import 'package:url_launcher/url_launcher.dart';
+
+late Database db;
+
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  db = await openDatabase('naya.db', version: 1, onCreate: (d, v) async {
+    await d.execute('CREATE TABLE cust(id INTEGER PRIMARY KEY, name TEXT NOT NULL, phone TEXT)');
+    // amt: cents. + ණය, - ගෙවීම
+    await d.execute('CREATE TABLE tx(id INTEGER PRIMARY KEY, cid INTEGER, amt INTEGER, note TEXT, at TEXT, del INTEGER DEFAULT 0)');
+  });
+  runApp(MaterialApp(
+    title: 'ණය පොත',
+    debugShowCheckedModeBanner: false,
+    theme: ThemeData(colorSchemeSeed: Colors.teal),
+    home: const PinPage(),
+  ));
+}
+
+String rs(int c) => 'රු. ${(c / 100).toStringAsFixed(2)}';
+String bal(int c) => c < 0 ? 'අත්තිකාරම් ${rs(-c)}' : rs(c);
+
+/// පිළිතුර: fields වල අගයන්, හෝ අවලංගු කළොත් null
+Future<List<String>?> ask(BuildContext context, String title, List<String> labels,
+    {TextInputType? type}) {
+  final cs = labels.map((_) => TextEditingController()).toList();
+  return showDialog<List<String>>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      title: Text(title),
+      content: SingleChildScrollView(
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          for (var i = 0; i < labels.length; i++)
+            TextField(
+              controller: cs[i],
+              autofocus: i == 0,
+              keyboardType: i == 0 ? type : null,
+              decoration: InputDecoration(labelText: labels[i]),
+            ),
+        ]),
+      ),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('එපා')),
+        FilledButton(
+            onPressed: () => Navigator.pop(ctx, cs.map((c) => c.text.trim()).toList()),
+            child: const Text('හරි')),
+      ],
+    ),
+  );
+}
+
+void msg(BuildContext context, String s) =>
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(s)));
+
+class PinPage extends StatefulWidget {
+  const PinPage({super.key});
+  @override
+  State<PinPage> createState() => _PinState();
+}
+
+class _PinState extends State<PinPage> {
+  final pin = TextEditingController();
+  String? saved;
+  @override
+  void initState() {
+    super.initState();
+    SharedPreferences.getInstance()
+        .then((p) => setState(() => saved = p.getString('pin')));
+  }
+
+  Future<void> enter() async {
+    if (pin.text.length != 4) return msg(context, 'ඉලක්කම් 4ක් ගහන්න');
+    if (saved == null) {
+      (await SharedPreferences.getInstance()).setString('pin', pin.text);
+    } else if (saved != pin.text) {
+      return msg(context, 'PIN එක වැරදියි');
+    }
+    if (!mounted) return;
+    Navigator.pushReplacement(context, MaterialPageRoute(builder: (_) => const Home()));
+  }
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+        body: Padding(
+          padding: const EdgeInsets.all(32),
+          child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
+            const Text('ණය පොත', style: TextStyle(fontSize: 32)),
+            TextField(
+                controller: pin,
+                obscureText: true,
+                maxLength: 4,
+                keyboardType: TextInputType.number,
+                decoration: InputDecoration(
+                    labelText: saved == null ? 'අලුත් PIN එකක් හදන්න' : 'PIN එක')),
+            FilledButton(onPressed: enter, child: const Text('ඇතුළු වන්න')),
+          ]),
+        ),
+      );
+}
+
+class Home extends StatefulWidget {
+  const Home({super.key});
+  @override
+  State<Home> createState() => _HomeState();
+}
+
+class _HomeState extends State<Home> {
+  List<Map<String, Object?>> list = [];
+  String q = '';
+  int total = 0, given = 0, got = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    load();
+  }
+
+  Future<void> load() async {
+    list = await db.rawQuery(
+        'SELECT c.*, COALESCE(SUM(t.amt),0) b FROM cust c '
+        'LEFT JOIN tx t ON t.cid=c.id AND t.del=0 GROUP BY c.id ORDER BY c.name');
+    final today = DateTime.now().toString().substring(0, 10);
+    final r = (await db.rawQuery(
+            'SELECT COALESCE(SUM(CASE WHEN amt>0 THEN amt END),0) g, '
+            'COALESCE(-SUM(CASE WHEN amt<0 THEN amt END),0) p '
+            'FROM tx WHERE del=0 AND at LIKE ?',
+            ['$today%']))
+        .first;
+    given = r['g'] as int;
+    got = r['p'] as int;
+    total = list.fold(0, (s, c) => (c['b'] as int) > 0 ? s + (c['b'] as int) : s);
+    if (mounted) setState(() {});
+  }
+
+  Future<void> add() async {
+    final v = await ask(context, 'අලුත් පාරිභෝගිකයා', ['නම', 'Phone (07...)']);
+    if (v == null || v[0].isEmpty) return;
+    await db.insert('cust', {'name': v[0], 'phone': v[1]});
+    load();
+  }
+
+  Future<void> backup() async {
+    final data = {'cust': await db.query('cust'), 'tx': await db.query('tx')};
+    final f = File('${(await getTemporaryDirectory()).path}/naya_backup.json');
+    await f.writeAsString(jsonEncode(data));
+    await SharePlus.instance.share(ShareParams(files: [XFile(f.path)]));
+  }
+
+  Future<void> restore() async {
+    final file = await openFile();
+    if (file == null || !mounted) return;
+    final ok = await ask(context, 'දැනට තියෙන data මැකෙනවා. YES ලියන්න', ['YES']);
+    if (ok == null || ok[0].toUpperCase() != 'YES') return;
+    try {
+      final data = jsonDecode(await file.readAsString());
+      await db.transaction((t) async {
+        for (final table in ['cust', 'tx']) {
+          await t.delete(table);
+          for (final row in data[table]) {
+            await t.insert(table, Map<String, Object?>.from(row));
+          }
+        }
+      });
+      load();
+    } catch (_) {
+      if (mounted) msg(context, 'Backup file එක වැරදියි');
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final shown = list
+        .where((c) => '${c['name']} ${c['phone']}'.toLowerCase().contains(q))
+        .toList();
+    return Scaffold(
+      appBar: AppBar(title: const Text('ණය පොත'), actions: [
+        IconButton(onPressed: backup, icon: const Icon(Icons.backup), tooltip: 'Backup'),
+        IconButton(onPressed: restore, icon: const Icon(Icons.restore), tooltip: 'Restore'),
+      ]),
+      floatingActionButton:
+          FloatingActionButton(onPressed: add, child: const Icon(Icons.person_add)),
+      body: Column(children: [
+        Card(
+          margin: const EdgeInsets.all(12),
+          child: ListTile(
+            title: Text('ලැබෙන්න තියෙන: ${rs(total)}',
+                style: const TextStyle(fontSize: 22, fontWeight: FontWeight.bold)),
+            subtitle: Text('අද දුන්න: ${rs(given)}\nඅද ලැබුණු: ${rs(got)}'),
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12),
+          child: TextField(
+              decoration: const InputDecoration(
+                  prefixIcon: Icon(Icons.search), labelText: 'සොයන්න'),
+              onChanged: (s) => setState(() => q = s.toLowerCase())),
+        ),
+        Expanded(
+          child: ListView.builder(
+            itemCount: shown.length,
+            itemBuilder: (_, i) {
+              final c = shown[i];
+              return ListTile(
+                title: Text('${c['name']}'),
+                subtitle: Text('${c['phone']}'),
+                trailing: Text(bal(c['b'] as int), style: const TextStyle(fontSize: 16)),
+                onTap: () async {
+                  await Navigator.push(
+                      context, MaterialPageRoute(builder: (_) => Detail(c)));
+                  load();
+                },
+              );
+            },
+          ),
+        ),
+      ]),
+    );
+  }
+}
+
+class Detail extends StatefulWidget {
+  final Map<String, Object?> c;
+  const Detail(this.c, {super.key});
+  @override
+  State<Detail> createState() => _DetailState();
+}
+
+class _DetailState extends State<Detail> {
+  List<Map<String, Object?>> tx = [];
+  int get total =>
+      tx.where((t) => t['del'] == 0).fold(0, (s, t) => s + (t['amt'] as int));
+
+  @override
+  void initState() {
+    super.initState();
+    load();
+  }
+
+  Future<void> load() async {
+    tx = await db.query('tx', where: 'cid=?', whereArgs: [widget.c['id']], orderBy: 'id DESC');
+    if (mounted) setState(() {});
+  }
+
+  Future<void> add(int sign) async {
+    final v = await ask(context, sign > 0 ? 'ණයට දුන්නා' : 'සල්ලි ලැබුණා',
+        ['ගාණ (රු.)', 'විස්තරය'],
+        type: const TextInputType.numberWithOptions(decimal: true));
+    if (v == null) return;
+    final n = double.tryParse(v[0]);
+    if (n == null || !n.isFinite || n <= 0) {
+      if (mounted) msg(context, 'හරි ගාණක් ගහන්න');
+      return;
+    }
+    await db.insert('tx', {
+      'cid': widget.c['id'],
+      'amt': (n * 100).round() * sign,
+      'note': v[1],
+      'at': DateTime.now().toString().substring(0, 16),
+    });
+    load();
+  }
+
+  Future<void> remove(int id) async {
+    final ok = await ask(context, 'අවලංගු කරන්න YES ලියන්න', ['YES']);
+    if (ok == null || ok[0].toUpperCase() != 'YES') return;
+    await db.update('tx', {'del': 1}, where: 'id=?', whereArgs: [id]);
+    load();
+  }
+
+  Future<void> remind() async {
+    var p = '${widget.c['phone']}'.replaceAll(RegExp(r'\D'), '');
+    if (p.startsWith('0')) p = '94${p.substring(1)}';
+    if (p.length < 11) return msg(context, 'Phone නම්බරය හරි නෑ');
+    final text = 'ආයුබෝවන් ${widget.c['name']}, ඔබගේ ඉතිරි ණය මුදල ${rs(total)}. ස්තූතියි.';
+    await launchUrl(Uri.parse('https://wa.me/$p?text=${Uri.encodeComponent(text)}'),
+        mode: LaunchMode.externalApplication);
+  }
+
+  Widget big(String label, Color color, int sign) => Expanded(
+        child: Padding(
+          padding: const EdgeInsets.all(8),
+          child: FilledButton(
+              style: FilledButton.styleFrom(
+                  backgroundColor: color, padding: const EdgeInsets.all(20)),
+              onPressed: () => add(sign),
+              child: Text(label)),
+        ),
+      );
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+        appBar: AppBar(title: Text('${widget.c['name']}'), actions: [
+          if (total > 0)
+            IconButton(onPressed: remind, icon: const Icon(Icons.send)),
+        ]),
+        bottomNavigationBar: SafeArea(
+          child: Row(children: [
+            big('ණයට දුන්නා', Colors.red, 1),
+            big('සල්ලි ලැබුණා', Colors.green, -1),
+          ]),
+        ),
+        body: Column(children: [
+          Padding(
+              padding: const EdgeInsets.all(16),
+              child: Text(bal(total), style: const TextStyle(fontSize: 30))),
+          Expanded(
+            child: ListView(children: [
+              for (final t in tx)
+                ListTile(
+                  title: Text(
+                    '${(t['amt'] as int) > 0 ? 'ණය' : 'ගෙවීම'}  ${rs((t['amt'] as int).abs())}',
+                    style: TextStyle(
+                        color: (t['amt'] as int) > 0 ? Colors.red : Colors.green,
+                        decoration: t['del'] == 1 ? TextDecoration.lineThrough : null),
+                  ),
+                  subtitle: Text('${t['at']}  ${t['note']}'),
+                  onLongPress: t['del'] == 1 ? null : () => remove(t['id'] as int),
+                ),
+            ]),
+          ),
+        ]),
+      );
+}
